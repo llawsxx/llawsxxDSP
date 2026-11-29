@@ -111,6 +111,25 @@ SDK 默认从 `third_party/VST_SDK_2.4` 或 `third_party/vst2sdk` 查找，也�
 cmake -S . -B build-vs -DVST2_SDK="D:\path\to\VST_SDK_2.4"
 ```
 
+## GitHub Actions 手动构建
+
+仓库提供 `.github/workflows/build.yml`，仅通过 `workflow_dispatch` 手动触发，
+不会在 push 或 pull request 时自动运行。
+
+1. 将工作流文件推送到 GitHub 仓库的默认分支。
+2. 打开仓库的 **Actions** 页面，选择 **Build Windows VST2**。
+3. 点击 **Run workflow**，选择要构建的分支，填写新版本号（例如 `v1.0.0`）并运行。
+4. 构建和测试成功后，工作流会为本次构建的提交创建同名标签和 GitHub Release，
+   自动生成发布说明，并将 `llawsxxDSP.dll` 上传到 Release 附件。
+   也可以在该次运行的 **Artifacts** 中下载
+   `llawsxxDSP-windows-x64-Release`，解压得到同一份 DLL。
+
+工作流使用 Windows Server 2022 和 Visual Studio 2022 构建 x64 Release，
+静态链接 MSVC 运行库，并执行 `dsp_modules` 和 `vst2_smoke` 两项测试。
+Actions 产物保留 30 天；构建或测试失败时不会上传 DLL 或发布 Release。
+版本号必须采用 `v主版本.次版本.修订号` 格式，且对应标签不能已存在，避免覆盖旧版本。
+工作流使用仓库自带的 `GITHUB_TOKEN` 和 `contents: write` 权限发布，无需额外配置 Secret。
+
 ## OBS 使用
 
 将 `llawsxxDSP.dll` 复制到 OBS 可以访问的 VST2 目录，重新启动 OBS，然后在
