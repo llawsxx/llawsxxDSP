@@ -1,10 +1,12 @@
 #include "aeffectx.h"
+#include "../simpledsp_parameters.h"
 #include <windows.h>
 #include <imm.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static VstInt32 requestedEditorWidth = 0;
@@ -33,9 +35,10 @@ int main(int argc, char** argv) {
     if (!mainEntry) return 4;
     AEffect* effect = mainEntry(host);
     if (!effect || effect->magic != kEffectMagic || effect->numInputs != 2 ||
-        effect->numOutputs != 2 || effect->numParams != 32 || !(effect->flags & effFlagsHasEditor)) return 5;
+        effect->numOutputs != 2 || effect->numParams != SimpleDSPParameters::ParamCount || !(effect->flags & effFlagsHasEditor)) return 5;
     if (effect->getParameter(effect, 0) >= 0.5f || effect->getParameter(effect, 13) >= 0.5f ||
-        effect->getParameter(effect, 18) >= 0.5f || effect->getParameter(effect, 22) >= 0.5f) return 15;
+        effect->getParameter(effect, 18) >= 0.5f || effect->getParameter(effect, 22) >= 0.5f ||
+        effect->getParameter(effect, SimpleDSPParameters::ExciterOn) >= 0.5f) return 15;
     effect->dispatcher(effect, effOpen, 0, 0, nullptr, 0);
     effect->dispatcher(effect, effSetSampleRate, 0, 0, nullptr, 48000.f);
     effect->dispatcher(effect, effSetBlockSize, 0, 256, nullptr, 0);
@@ -192,6 +195,55 @@ int main(int argc, char** argv) {
     if (!reverbHeard) return 23;
     effect->setParameter(effect, 13, 0.f);
     effect->setParameter(effect, 14, 0.5f);
+    {
+        using namespace SimpleDSPParameters;
+        const int lastBand = Bands - 1;
+        effect->setParameter(effect, bandFrequency(lastBand), std::log(50.f) / std::log(1000.f));
+        effect->setParameter(effect, bandGain(lastBand), 1.f);
+        effect->setParameter(effect, BandPresent + lastBand, 1.f);
+        effect->setParameter(effect, EqOn, 1.f);
+        float peak = 0.f;
+        for (int block = 0; block < 40; block++) {
+            for (int frame = 0; frame < frames; frame++) {
+                inL[frame] = .1f * std::sin(static_cast<float>(phase));
+                inR[frame] = 0.f;
+                phase += 2.0 * 3.14159265358979323846 * 1000.0 / 48000.0;
+            }
+            effect->processReplacing(effect, inputs, outputs, frames);
+            if (block > 30) for (float sample : outL) peak = std::max(peak, std::fabs(sample));
+            for (float sample : outR) if (sample != 0.f) return 42;
+        }
+        if (peak < .45f) return 43;
+        effect->setParameter(effect, BandPresent + lastBand, 0.f);
+        effect->setParameter(effect, EqOn, 0.f);
+        effect->setParameter(effect, ExciterFrequency, std::log(15.f) / std::log(600.f));
+        effect->setParameter(effect, ExciterDrive, 1.f);
+        effect->setParameter(effect, ExciterAmount, 1.f);
+        effect->setParameter(effect, ExciterOn, 1.f);
+        double excitation = 0;
+        for (int block = 0; block < 40; block++) {
+            for (int frame = 0; frame < frames; frame++) {
+                inL[frame] = .3f * std::sin(static_cast<float>(phase));
+                inR[frame] = 0.f;
+                phase += 2.0 * 3.14159265358979323846 * 2000.0 / 48000.0;
+            }
+            effect->processReplacing(effect, inputs, outputs, frames);
+            for (int frame = 0; frame < frames; frame++) {
+                if (!std::isfinite(outL[frame]) || outR[frame] != 0.f) return 44;
+                if (block > 10) excitation += std::fabs(outL[frame] - inL[frame]);
+            }
+        }
+        if (excitation < 1.0) return 45;
+        effect->setParameter(effect, ExciterOn, 0.f);
+        for (int block = 0; block < 4; block++) effect->processReplacing(effect, inputs, outputs, frames);
+        if (outL != inL || outR != inR) return 46;
+        effect->setParameter(effect, ExciterDrive, .5f);
+        effect->setParameter(effect, ExciterAmount, .15f);
+        const float previous = effect->getParameter(effect, ExciterDrive);
+        effect->setParameter(effect, ExciterDrive, std::numeric_limits<float>::quiet_NaN());
+        effect->setParameter(effect, ExciterDrive, std::numeric_limits<float>::infinity());
+        if (effect->getParameter(effect, ExciterDrive) != previous) return 47;
+    }
     ERect* rect = nullptr;
     if (!effect->dispatcher(effect, effEditGetRect, 0, 0, &rect, 0) || !rect || rect->right < 920 || rect->bottom < 650 ||
         std::abs(rect->right * 650 - rect->bottom * 920) > 920) return 8;
@@ -211,12 +263,57 @@ int main(int argc, char** argv) {
     const float eqAfter = effect->getParameter(effect, 0);
     if ((eqBefore >= 0.5f) == (eqAfter >= 0.5f)) return 11;
     const float gainBefore = effect->getParameter(effect, 2);
-    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(390, 437));
-    SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, editorPoint(490, 437));
-    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(490, 437));
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(520, 503));
+    SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, editorPoint(620, 475));
+    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(620, 475));
     if (effect->getParameter(effect, 2) <= gainBefore) return 12;
-    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(250, 365));
-    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(250, 365));
+    using namespace SimpleDSPParameters;
+    auto click = [&](int positionX, int positionY) {
+        SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(positionX, positionY));
+        SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(positionX, positionY));
+    };
+    click(235, 412);
+    if (effect->getParameter(effect, BandPresent + 4) < .5f) return 35;
+    click(500, 412);
+    if (std::fabs(effect->getParameter(effect, BandTypes + 4) - 1.f / 6.f) > .001f) return 36;
+    click(690, 412);
+    if (effect->getParameter(effect, BandEnabled + 4) >= .5f) return 37;
+    click(300, 412);
+    if (effect->getParameter(effect, BandPresent + 4) >= .5f) return 38;
+    click(380, 412);
+    UpdateWindow(editor);
+    for (int band = 0; band < Bands; band++)
+        if (effect->getParameter(effect, BandPresent + band) >= .5f) return 48;
+    for (int band = 0; band < Bands + 1; band++) click(235, 412);
+    for (int band = 0; band < Bands; band++)
+        if (effect->getParameter(effect, BandPresent + band) < .5f) return 49;
+    UpdateWindow(editor);
+    const int orderedModules[] = {EqOn, ExciterOn, RevOn, LoudOn, LimOn};
+    for (int module = 0; module < 5; module++) {
+        float previous[5];
+        for (int position = 0; position < 5; position++)
+            previous[position] = effect->getParameter(effect, orderedModules[position]);
+        click(150 + module * 158, 325);
+        for (int position = 0; position < 5; position++) {
+            float expected = position == module ? (previous[position] >= .5f ? 0.f : 1.f) : previous[position];
+            if (effect->getParameter(effect, orderedModules[position]) != expected) return 53;
+        }
+        click(150 + module * 158, 325);
+    }
+    click(250, 365);
+    click(380, 410);
+    HWND exciterEdit = GetWindow(editor, GW_CHILD);
+    if (!exciterEdit) return 39;
+    SetWindowTextA(exciterEdit, "4000");
+    SendMessageW(exciterEdit, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(editor, WM_APP + 37, 1, 0);
+    float expectedFrequency = std::log(4000.f / 20.f) / std::log(12000.f / 20.f);
+    if (std::fabs(effect->getParameter(effect, ExciterFrequency) - expectedFrequency) > .001f) return 40;
+    click(330, 325);
+    if (effect->getParameter(effect, ExciterOn) < .5f) return 41;
+    click(330, 325);
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(440, 365));
+    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(440, 365));
     const float roomBefore = effect->getParameter(effect, 14);
     SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(180, 425));
     SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, editorPoint(350, 425));
@@ -232,11 +329,11 @@ int main(int argc, char** argv) {
     SendMessageW(editor, WM_APP + 37, 1, 0);
     if (effect->getParameter(effect, 14) < 0.74f || effect->getParameter(effect, 14) > 0.76f) return 18;
     // Exercise the live gain readouts on the loudness and limiter tabs.
-    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(470, 365));
-    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(470, 365));
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(620, 365));
+    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(620, 365));
     UpdateWindow(editor);
-    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(690, 365));
-    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(690, 365));
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, editorPoint(800, 365));
+    SendMessageW(editor, WM_LBUTTONUP, 0, editorPoint(800, 365));
     UpdateWindow(editor);
     SendMessageW(editor, WM_DPICHANGED, MAKELPARAM(144, 144), 0);
     RECT scaledClient{};
@@ -245,6 +342,10 @@ int main(int argc, char** argv) {
     UpdateWindow(editor);
     if (scaledClient.right != 1380 || scaledClient.bottom != 975 ||
         requestedEditorWidth != 1380 || requestedEditorHeight != 975) return 24;
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 550));
+    SendMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(100, 550));
+    InvalidateRect(editor, nullptr, FALSE);
+    UpdateWindow(editor);
     effect->dispatcher(effect, effEditClose, 0, 0, nullptr, 0);
     DestroyWindow(parent);
     parent = CreateWindowExW(0, L"STATIC", L"host", WS_OVERLAPPEDWINDOW, 0, 0, 1000, 750, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -255,6 +356,32 @@ int main(int argc, char** argv) {
     effect->dispatcher(effect, effEditClose, 0, 0, nullptr, 0);
     DestroyWindow(parent);
     effect->dispatcher(effect, effMainsChanged, 0, 0, nullptr, 0);
+    std::vector<float> savedParameters(ParamCount);
+    for (int parameter = 0; parameter < ParamCount; parameter++)
+        savedParameters[parameter] = effect->getParameter(effect, parameter);
+    effect->dispatcher(effect, effClose, 0, 0, nullptr, 0);
+    effect = mainEntry(host);
+    if (!effect) return 50;
+    effect->dispatcher(effect, effOpen, 0, 0, nullptr, 0);
+    for (int parameter = 0; parameter < ParamCount; parameter++) {
+        effect->setParameter(effect, parameter, savedParameters[parameter]);
+        if (effect->getParameter(effect, parameter) != savedParameters[parameter]) return 51;
+    }
+    effect->setParameter(effect, EqOn, 1.f);
+    effect->setParameter(effect, ExciterOn, 1.f);
+    for (int rate : {8000, 44100, 96000, 192000}) {
+        effect->dispatcher(effect, effSetSampleRate, 0, 0, nullptr, static_cast<float>(rate));
+        effect->dispatcher(effect, effMainsChanged, 0, 1, nullptr, 0);
+        for (int block = 0; block < 20; block++) {
+            effect->setParameter(effect, BandTypes + block % Bands, (block % 7) / 6.f);
+            effect->setParameter(effect, bandFrequency(block % Bands), block % 2 ? 1.f : 0.f);
+            effect->setParameter(effect, bandQuality(block % Bands), block % 2 ? 1.f : 0.f);
+            effect->processReplacing(effect, inputs, outputs, frames);
+            for (int frame = 0; frame < frames; frame++)
+                if (!std::isfinite(outL[frame]) || !std::isfinite(outR[frame])) return 52;
+        }
+        effect->dispatcher(effect, effMainsChanged, 0, 0, nullptr, 0);
+    }
     effect->dispatcher(effect, effClose, 0, 0, nullptr, 0);
     FreeLibrary(module);
     return 0;

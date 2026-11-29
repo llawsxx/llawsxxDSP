@@ -5,6 +5,7 @@ class SimpleDSPUiSource {
 public:
     virtual ~SimpleDSPUiSource() = default;
     virtual float uiParameter(int index) const = 0;
+    virtual int uiSampleRate() const = 0;
     virtual void uiSetParameter(int index, float value) = 0;
     virtual void uiBeginEdit(int index) = 0;
     virtual void uiEndEdit(int index) = 0;

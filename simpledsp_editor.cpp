@@ -1,6 +1,10 @@
 #include "simpledsp_editor.h"
+#include "simpledsp_parameters.h"
+#include "parametric_eq.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstring>
 #ifdef _WIN32
@@ -9,24 +13,21 @@
 
 namespace
 {
-    constexpr int Width = 920, Height = 650, ParamCount = 32, WaveMax = 16384;
+    using namespace SimpleDSPParameters;
+    constexpr int Width = 920, Height = 650, WaveMax = 16384, ModuleCount = 5;
     constexpr UINT CommitEditMessage = WM_APP + 37;
     constexpr int SwitchTop = 314, TabTop = 350, ContentTop = 398;
-    constexpr int moduleParams[4] = {0, 13, 18, 22};
-    constexpr int tabCounts[4] = {12, 4, 6, 6};
-    constexpr int tabParams[4][12] = {
-        {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
-        {14, 15, 16, 17, -1, -1, -1, -1, -1, -1, -1, -1},
-        {19, 20, 21, 29, 30, 31, -1, -1, -1, -1, -1, -1},
-        {23, 24, 25, 26, 27, 28, -1, -1, -1, -1, -1, -1}};
-    const char *moduleNames[4] = {"EQUALIZER", "REVERB", "LOUDNESS", "LIMITER"};
-    const char *names[ParamCount] = {
-        "EQ On", "EQ1 Freq", "EQ1 Gain", "EQ1 Q", "EQ2 Freq", "EQ2 Gain", "EQ2 Q",
-        "EQ3 Freq", "EQ3 Gain", "EQ3 Q", "EQ4 Freq", "EQ4 Gain", "EQ4 Q", "Rev On",
-        "Room", "Decay", "Damping", "Mix", "Loud On", "Target", "LRA", "TruePk", "Lim On",
-        "Input", "Limit", "Release", "Ceiling", "Lookahead", "Adaptive",
-        "Boost Only", "Lookahead", "Update Interval"};
-    bool isToggle(int parameter) { return parameter == 28 || parameter == 29; }
+    constexpr int GraphLeft = 50, GraphRight = 880, GraphTop = 448, GraphBottom = 558;
+    constexpr int moduleParams[ModuleCount] = {EqOn, ExciterOn, RevOn, LoudOn, LimOn};
+    constexpr int tabCounts[ModuleCount] = {3, 6, 4, 6, 6};
+    constexpr int tabParams[ModuleCount][6] = {
+        {-1, -1, -1, -1, -1, -1},
+        {ExciterFrequency, ExciterDrive, ExciterAmount, ExciterTone, ExciterEven, ExciterOutput},
+        {Room, Decay, Damp, Mix, -1, -1},
+        {Target, Lra, TruePeak, LoudBoostOnly, LoudLookahead, LoudUpdateMs},
+        {LimInput, Limit, Release, Ceiling, Lookahead, Adaptive}};
+    const char *moduleNames[ModuleCount] = {"GRAPHIC EQ", "EXCITER", "REVERB", "LOUDNESS", "LIMITER"};
+    bool isToggle(int parameter) { return toggle(parameter); }
     float clampf(float x, float a, float b) { return std::max(a, std::min(b, x)); }
     UINT windowDpi(HWND window)
     {
@@ -106,6 +107,7 @@ namespace
         }
         void close() override
         {
+            mouseUp();
             if (window)
             {
                 KillTimer(window, 1);
@@ -144,7 +146,28 @@ namespace
             }
             case WM_MOUSEMOVE:
                 if (wParam & MK_LBUTTON)
-                    self->mouseMove(self->logicalPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)).x);
+                {
+                    POINT point = self->logicalPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                    self->mouseMove(point.x, point.y);
+                }
+                return 0;
+            case WM_LBUTTONDBLCLK:
+            {
+                POINT point = self->logicalPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                if (self->selectedTab == 0 && inside(self->graphRect(), point.x, point.y))
+                    self->addBand(point.x, point.y);
+                return 0;
+            }
+            case WM_MOUSEWHEEL:
+                if (self->selectedTab == 0 && self->bandExists(self->selectedBand))
+                {
+                    int parameter = bandQuality(self->selectedBand);
+                    self->setValue(parameter, self->source->uiParameter(parameter) + GET_WHEEL_DELTA_WPARAM(wParam) / 120.f * .025f);
+                }
+                return 0;
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                self->mouseUp();
                 return 0;
             case WM_LBUTTONUP:
                 self->mouseUp();
@@ -218,20 +241,19 @@ namespace
 
         RECT moduleRect(int module) const
         {
-            int x = 104 + module * 198;
-            return RECT{x, SwitchTop, x + 178, SwitchTop + 27};
+            int x = 104 + module * 158;
+            return RECT{x, SwitchTop, x + 150, SwitchTop + 27};
         }
         RECT tabRect(int tab) const
         {
-            int x = 20 + tab * 220;
-            return RECT{x, TabTop, x + 210, TabTop + 34};
+            int x = 20 + tab * 176;
+            return RECT{x, TabTop, x + 166, TabTop + 34};
         }
         RECT controlRect(int slot) const
         {
             if (selectedTab == 0)
             {
-                int band = slot / 3, column = slot % 3;
-                int x = 20 + column * 293, y = ContentTop + band * 61;
+                int x = 20 + slot * 293, y = 588;
                 return RECT{x, y, x + 280, y + 54};
             }
             int column = slot % 2, row = slot / 2;
@@ -249,7 +271,7 @@ namespace
         void drawModules(HDC dc)
         {
             text(dc, 20, 321, RGB(176, 184, 195), "DSP:");
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < ModuleCount; i++)
             {
                 RECT r = moduleRect(i);
                 bool on = source->uiParameter(moduleParams[i]) >= .5f;
@@ -261,7 +283,7 @@ namespace
 
         void drawTabs(HDC dc)
         {
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < ModuleCount; i++)
             {
                 RECT r = tabRect(i);
                 bool selected = i == selectedTab;
@@ -274,12 +296,18 @@ namespace
 
         void drawControls(HDC dc)
         {
+            if (selectedTab == 0)
+            {
+                drawEqualizer(dc);
+                if (!bandExists(selectedBand))
+                    return;
+            }
             for (int slot = 0; slot < tabCounts[selectedTab]; slot++)
             {
-                int parameter = tabParams[selectedTab][slot];
+                int parameter = controlParameter(slot);
                 RECT r = controlRect(slot);
                 fill(dc, r.left, r.top, r.right, r.bottom, RGB(28, 32, 40));
-                text(dc, r.left + 10, r.top + 8, RGB(198, 205, 215), names[parameter]);
+                text(dc, r.left + 10, r.top + 8, RGB(198, 205, 215), parameterName(parameter));
                 float value = source->uiParameter(parameter);
                 if (isToggle(parameter))
                 {
@@ -303,11 +331,190 @@ namespace
             }
         }
 
+        int controlParameter(int slot) const
+        {
+            return selectedTab == 0 ? bandFrequency(selectedBand) + slot : tabParams[selectedTab][slot];
+        }
+        bool bandExists(int band) const
+        {
+            return band >= 0 && band < Bands && source->uiParameter(BandPresent + band) >= .5f;
+        }
+        int bandType(int band) const { return (int)std::round(source->uiParameter(BandTypes + band) * 6.f); }
+        bool hasGain(int band) const
+        {
+            int type = bandType(band);
+            return type == EQ_BELL || type == EQ_LOW_SHELF || type == EQ_HIGH_SHELF;
+        }
+        float maximumFrequency() const { return std::min(20000.f, source->uiSampleRate() * .49f); }
+        RECT graphRect() const { return RECT{GraphLeft, GraphTop, GraphRight, GraphBottom}; }
+        float frequencyAt(int position) const
+        {
+            RECT bounds = graphRect();
+            return 20.f * std::pow(maximumFrequency() / 20.f, clampf((float)(position - bounds.left) / (bounds.right - bounds.left), 0.f, 1.f));
+        }
+        float gainAt(int position) const
+        {
+            RECT bounds = graphRect();
+            return EqGainRange * (1.f - 2.f * clampf((float)(position - bounds.top) / (bounds.bottom - bounds.top), 0.f, 1.f));
+        }
+        POINT nodePoint(int band) const
+        {
+            RECT bounds = graphRect();
+            float frequency = std::min(maximumFrequency(), 20.f * std::pow(1000.f, source->uiParameter(bandFrequency(band))));
+            float gain = hasGain(band) ? (2.f * source->uiParameter(bandGain(band)) - 1.f) * EqGainRange : 0.f;
+            return POINT{bounds.left + (int)((bounds.right - bounds.left) * std::log(frequency / 20.f) / std::log(maximumFrequency() / 20.f)),
+                         bounds.top + (int)((bounds.bottom - bounds.top) * (EqGainRange - gain) / (2.f * EqGainRange))};
+        }
+        COLORREF bandColor(int band) const
+        {
+            const COLORREF colors[] = {RGB(255, 190, 102), RGB(101, 217, 165), RGB(98, 185, 255), RGB(215, 150, 255)};
+            return colors[band % 4];
+        }
+        void setValue(int parameter, float value)
+        {
+            source->uiBeginEdit(parameter);
+            source->uiSetParameter(parameter, clampf(value, 0.f, 1.f));
+            source->uiEndEdit(parameter);
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        void addBand(int positionX = -1, int positionY = -1)
+        {
+            for (int band = 0; band < Bands; band++)
+                if (!bandExists(band))
+                {
+                    selectedBand = band;
+                    float frequency = positionX < 0 ? 1000.f : frequencyAt(positionX);
+                    float gain = positionY < 0 ? 0.f : gainAt(positionY);
+                    setValue(bandFrequency(band), std::log(frequency / 20.f) / std::log(1000.f));
+                    setValue(bandGain(band), (gain + EqGainRange) / (2.f * EqGainRange));
+                    setValue(bandQuality(band), std::log(10.f) / std::log(200.f));
+                    setValue(BandTypes + band, 0.f);
+                    setValue(BandEnabled + band, 1.f);
+                    setValue(BandPresent + band, 1.f);
+                    return;
+                }
+        }
+        void selectBand(int direction)
+        {
+            for (int offset = 1; offset <= Bands; offset++)
+            {
+                int candidate = (selectedBand + direction * offset + Bands * 2) % Bands;
+                if (bandExists(candidate))
+                {
+                    selectedBand = candidate;
+                    break;
+                }
+            }
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        void drawEqualizer(HDC dc)
+        {
+            if (!bandExists(selectedBand) && graphDragging < 0)
+                for (int band = 0; band < Bands; band++)
+                    if (bandExists(band))
+                    {
+                        selectedBand = band;
+                        break;
+                    }
+            auto button = [&](int left, int right, const char *label) {
+                fill(dc, left, 400, right, 426, RGB(42, 49, 61));
+                text(dc, left + 7, 406, RGB(214, 225, 236), label);
+            };
+            button(20, 50, "<");
+            button(55, 85, ">");
+            char label[64];
+            int count = 0;
+            for (int band = 0; band < Bands; band++)
+                if (bandExists(band)) count++;
+            std::snprintf(label, sizeof(label), "Node %d (%d/%d)", bandExists(selectedBand) ? selectedBand + 1 : 0, count, Bands);
+            text(dc, 96, 407, RGB(190, 205, 220), label);
+            button(210, 265, "Add");
+            button(275, 345, "Remove");
+            button(355, 415, "Clear");
+            if (bandExists(selectedBand))
+            {
+                std::snprintf(label, sizeof(label), "Type: %s >", filterName(bandType(selectedBand)));
+                button(430, 625, label);
+                button(640, 745, source->uiParameter(BandEnabled + selectedBand) >= .5f ? "Node: ON" : "Node: OFF");
+                button(760, 880, "Reset node");
+            }
+            text(dc, 50, 430, RGB(144, 157, 174), "Drag nodes: frequency / gain    Wheel: Q    Double-click: add node    Type: click to cycle");
+            RECT bounds = graphRect();
+            fill(dc, bounds.left, bounds.top, bounds.right + 1, bounds.bottom + 1, RGB(12, 17, 24));
+            for (int gain = -(int)EqGainRange; gain <= (int)EqGainRange; gain += 9)
+            {
+                int position = bounds.top + (int)((EqGainRange - gain) / (2.f * EqGainRange) * (bounds.bottom - bounds.top));
+                line(dc, bounds.left, position, bounds.right, position, gain == 0 ? RGB(74, 86, 105) : RGB(35, 43, 56));
+                std::snprintf(label, sizeof(label), "%+d", gain);
+                text(dc, 23, position - 6, RGB(133, 147, 168), label);
+            }
+            const int frequencies[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000};
+            for (int frequency : frequencies)
+                if (frequency <= maximumFrequency())
+                {
+                    int position = bounds.left + (int)(std::log(frequency / 20.f) / std::log(maximumFrequency() / 20.f) * (bounds.right - bounds.left));
+                    line(dc, position, bounds.top, position, bounds.bottom, RGB(35, 43, 56));
+                    std::snprintf(label, sizeof(label), frequency >= 1000 ? "%dk" : "%d", frequency >= 1000 ? frequency / 1000 : frequency);
+                    text(dc, position - 7, 564, RGB(133, 147, 168), label);
+                }
+            double coefficients[Bands][5]{};
+            for (int band = 0; band < Bands; band++)
+                if (bandExists(band) && source->uiParameter(BandEnabled + band) >= .5f)
+                    parametric_eq_design(bandType(band), source->uiSampleRate(),
+                        20.f * std::pow(1000.f, source->uiParameter(bandFrequency(band))),
+                        (2.f * source->uiParameter(bandGain(band)) - 1.f) * EqGainRange,
+                        .1f * std::pow(200.f, source->uiParameter(bandQuality(band))), coefficients[band]);
+            constexpr int CurvePoints = (GraphRight - GraphLeft) / 2 + 1;
+            POINT bandCurves[Bands][CurvePoints]{}, totalCurve[CurvePoints]{};
+            for (int position = bounds.left; position <= bounds.right; position += 2)
+            {
+                double omega = 6.283185307179586 * frequencyAt(position) / source->uiSampleRate();
+                std::complex<double> delay(std::cos(omega), -std::sin(omega));
+                double totalDb = 0;
+                for (int band = 0; band < Bands; band++)
+                {
+                    if (!bandExists(band) || source->uiParameter(BandEnabled + band) < .5f) continue;
+                    const double *values = coefficients[band];
+                    double magnitude = std::abs((values[0] + values[1] * delay + values[2] * delay * delay) /
+                                                (1.0 + values[3] * delay + values[4] * delay * delay));
+                    double decibels = 20.0 * std::log10(std::max(1e-12, magnitude));
+                    totalDb += decibels;
+                    int height = bounds.top + (int)((EqGainRange - clampf((float)decibels, -EqGainRange, EqGainRange)) /
+                                                   (2.f * EqGainRange) * (bounds.bottom - bounds.top));
+                    bandCurves[band][(position - bounds.left) / 2] = POINT{position, height};
+                }
+                int height = bounds.top + (int)((EqGainRange - clampf((float)totalDb, -EqGainRange, EqGainRange)) /
+                                               (2.f * EqGainRange) * (bounds.bottom - bounds.top));
+                totalCurve[(position - bounds.left) / 2] = POINT{position, height};
+            }
+            auto curve = [&](const POINT *points, COLORREF color, int width) {
+                HPEN pen = CreatePen(PS_SOLID, width, color);
+                HGDIOBJ previous = SelectObject(dc, pen);
+                Polyline(dc, points, CurvePoints);
+                SelectObject(dc, previous);
+                DeleteObject(pen);
+            };
+            for (int band = 0; band < Bands; band++)
+                if (bandExists(band) && source->uiParameter(BandEnabled + band) >= .5f)
+                    curve(bandCurves[band], bandColor(band), 1);
+            curve(totalCurve, source->uiParameter(EqOn) >= .5f ? RGB(107, 234, 244) : RGB(129, 142, 159), 2);
+            for (int band = 0; band < Bands; band++)
+                if (bandExists(band))
+                {
+                    POINT point = nodePoint(band);
+                    int radius = band == selectedBand ? 8 : 6;
+                    fill(dc, point.x - radius, point.y - radius, point.x + radius + 1, point.y + radius + 1,
+                         source->uiParameter(BandEnabled + band) >= .5f ? bandColor(band) : RGB(83, 91, 104));
+                    std::snprintf(label, sizeof(label), "%d", band + 1);
+                    text(dc, point.x - 3, point.y - 6, RGB(12, 17, 24), label);
+                }
+        }
+
         void drawGainStatus(HDC dc)
         {
             constexpr int top = 606, bottom = 638;
             char value[24];
-            if (selectedTab == 2)
+            if (moduleParams[selectedTab] == LoudOn)
             {
                 fill(dc, 60, top, 430, bottom, RGB(24, 28, 35));
                 text(dc, 74, top + 10, RGB(170, 179, 191), "Loudness Gain");
@@ -320,7 +527,7 @@ namespace
                 std::snprintf(value, sizeof(value), "%+.1f dB", gain);
                 text(dc, 730, top + 10, gain < -.05f ? RGB(255, 177, 84) : RGB(120, 205, 153), value);
             }
-            else if (selectedTab == 3)
+            else if (moduleParams[selectedTab] == LimOn)
             {
                 fill(dc, 60, top, 840, bottom, RGB(24, 28, 35));
                 text(dc, 74, top + 10, RGB(170, 179, 191), "Limiter Gain");
@@ -348,7 +555,7 @@ namespace
             HGDIOBJ oldFont = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
             SetBkMode(dc, TRANSPARENT);
             fill(dc, 0, 0, Width, Height, RGB(20, 23, 29));
-            text(dc, 20, 12, RGB(238, 242, 248), "llawsxxDSP   EQ > Reverb > Loudness > Limiter");
+            text(dc, 20, 12, RGB(238, 242, 248), "llawsxxDSP   Graphic EQ > Exciter > Reverb > Loudness > Limiter");
             std::array<float, WaveMax> input{}, output{};
             source->uiCopyWave(density, input.data(), output.data());
             drawWave(dc, 38, "INPUT WAVEFORM", input.data(), RGB(67, 220, 143));
@@ -414,6 +621,8 @@ namespace
         }
         int controlAt(int x, int y) const
         {
+            if (selectedTab == 0 && !bandExists(selectedBand))
+                return -1;
             for (int slot = 0; slot < tabCounts[selectedTab]; slot++)
                 if (inside(controlRect(slot), x, y))
                     return slot;
@@ -421,7 +630,7 @@ namespace
         }
         void setFromX(int slot, int x)
         {
-            int parameter = tabParams[selectedTab][slot];
+            int parameter = controlParameter(slot);
             RECT r = controlRect(slot), input = inputRect(slot);
             int start = sliderStart(r), end = input.left - 9;
             source->uiSetParameter(parameter, clampf((float)(x - start) / (end - start), 0.f, 1.f));
@@ -458,7 +667,7 @@ namespace
         void beginTextEdit(int slot)
         {
             finishEdit(true);
-            editingParameter = tabParams[selectedTab][slot];
+            editingParameter = controlParameter(slot);
             RECT r = physicalRect(inputRect(slot));
             char value[48];
             source->uiParameterText(editingParameter, value, sizeof(value));
@@ -515,7 +724,7 @@ namespace
                         return;
                     }
             }
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < ModuleCount; i++)
                 if (inside(moduleRect(i), x, y))
                 {
                     int p = moduleParams[i];
@@ -525,18 +734,74 @@ namespace
                     InvalidateRect(window, nullptr, FALSE);
                     return;
                 }
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < ModuleCount; i++)
                 if (inside(tabRect(i), x, y))
                 {
+                    mouseUp();
                     selectedTab = i;
                     dragging = -1;
                     InvalidateRect(window, nullptr, FALSE);
                     return;
                 }
+            if (selectedTab == 0)
+            {
+                if (y >= 400 && y <= 426)
+                {
+                    if (x >= 20 && x <= 50) selectBand(-1);
+                    else if (x >= 55 && x <= 85) selectBand(1);
+                    else if (x >= 210 && x <= 265) addBand();
+                    else if (x >= 275 && x <= 345 && bandExists(selectedBand))
+                    {
+                        setValue(BandPresent + selectedBand, 0.f);
+                        selectBand(1);
+                    }
+                    else if (x >= 355 && x <= 415)
+                    {
+                        for (int band = 0; band < Bands; band++) setValue(BandPresent + band, 0.f);
+                    }
+                    else if (bandExists(selectedBand))
+                    {
+                        if (x >= 430 && x <= 625)
+                            setValue(BandTypes + selectedBand, ((bandType(selectedBand) + 1) % 7) / 6.f);
+                        else if (x >= 640 && x <= 745)
+                            setValue(BandEnabled + selectedBand, source->uiParameter(BandEnabled + selectedBand) >= .5f ? 0.f : 1.f);
+                        else if (x >= 760 && x <= 880)
+                        {
+                            setValue(bandGain(selectedBand), .5f);
+                            setValue(bandQuality(selectedBand), std::log(10.f) / std::log(200.f));
+                            setValue(BandTypes + selectedBand, 0.f);
+                            setValue(BandEnabled + selectedBand, 1.f);
+                        }
+                    }
+                    return;
+                }
+                int closestBand = -1, closestDistance = 225;
+                for (int band = 0; band < Bands; band++)
+                    if (bandExists(band))
+                    {
+                        POINT point = nodePoint(band);
+                        int distance = (point.x - x) * (point.x - x) + (point.y - y) * (point.y - y);
+                        if (distance < closestDistance)
+                        {
+                            closestBand = band;
+                            closestDistance = distance;
+                        }
+                    }
+                if (closestBand >= 0)
+                {
+                    selectedBand = graphDragging = closestBand;
+                    source->uiBeginEdit(bandFrequency(selectedBand));
+                    graphGainDrag = hasGain(selectedBand);
+                    if (graphGainDrag) source->uiBeginEdit(bandGain(selectedBand));
+                    SetCapture(window);
+                    mouseMove(x, y);
+                    return;
+                }
+            }
             int slot = controlAt(x, y);
             if (slot < 0)
                 return;
-            int parameter = tabParams[selectedTab][slot];
+            int parameter = controlParameter(slot);
             if (!isToggle(parameter) && inside(inputRect(slot), x, y))
             {
                 beginTextEdit(slot);
@@ -552,22 +817,38 @@ namespace
             else
             {
                 dragging = slot;
+                draggingParameter = parameter;
                 SetCapture(window);
                 setFromX(slot, x);
             }
         }
-        void mouseMove(int x)
+        void mouseMove(int x, int y)
         {
+            if (graphDragging >= 0)
+            {
+                source->uiSetParameter(bandFrequency(graphDragging), std::log(frequencyAt(x) / 20.f) / std::log(1000.f));
+                if (graphGainDrag)
+                    source->uiSetParameter(bandGain(graphDragging), (gainAt(y) + EqGainRange) / (2.f * EqGainRange));
+                InvalidateRect(window, nullptr, FALSE);
+            }
             if (dragging >= 0)
                 setFromX(dragging, x);
         }
         void mouseUp()
         {
+            if (graphDragging >= 0)
+            {
+                int band = graphDragging;
+                graphDragging = -1;
+                source->uiEndEdit(bandFrequency(band));
+                if (graphGainDrag) source->uiEndEdit(bandGain(band));
+                if (GetCapture() == window) ReleaseCapture();
+            }
             if (dragging >= 0)
             {
-                source->uiEndEdit(tabParams[selectedTab][dragging]);
+                source->uiEndEdit(draggingParameter);
                 dragging = -1;
-                ReleaseCapture();
+                if (GetCapture() == window) ReleaseCapture();
             }
         }
 
@@ -578,6 +859,8 @@ namespace
         ERect editorRect{};
         UINT dpi = 96;
         int density = 4096, selectedTab = 0, dragging = -1, editingParameter = -1;
+        int selectedBand = 0, graphDragging = -1, draggingParameter = -1;
+        bool graphGainDrag = false;
     };
 }
 

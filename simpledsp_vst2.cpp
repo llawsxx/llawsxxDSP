@@ -1,6 +1,8 @@
 #include "audioeffectx.h"
 #include "convolution_reverb.h"
 #include "simpledsp_editor.h"
+#include "simpledsp_parameters.h"
+#include "harmonic_exciter.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,48 +18,9 @@
 
 namespace
 {
-    constexpr int Bands = 4, WaveSize = 16384, SubN = 30, GateN = 300, LraN = 30;
+    constexpr int WaveSize = 16384, SubN = 30, GateN = 300, LraN = 30;
     constexpr double Pi = 3.14159265358979323846;
-    enum Param
-    {
-        EqOn,
-        E1F,
-        E1G,
-        E1Q,
-        E2F,
-        E2G,
-        E2Q,
-        E3F,
-        E3G,
-        E3Q,
-        E4F,
-        E4G,
-        E4Q,
-        RevOn,
-        Room,
-        Decay,
-        Damp,
-        Mix,
-        LoudOn,
-        Target,
-        Lra,
-        TruePeak,
-        LimOn,
-        LimInput,
-        Limit,
-        Release,
-        Ceiling,
-        Lookahead,
-        Adaptive,
-        LoudBoostOnly,
-        LoudLookahead,
-        LoudUpdateMs,
-        ParamCount
-    };
-    const char *names[ParamCount] = {"EQ On", "EQ1 Freq", "EQ1 Gain", "EQ1 Q", "EQ2 Freq", "EQ2 Gain", "EQ2 Q",
-                                     "EQ3 Freq", "EQ3 Gain", "EQ3 Q", "EQ4 Freq", "EQ4 Gain", "EQ4 Q", "Rev On", "Room", "Decay", "Damping",
-                                     "Mix", "Loud On", "Target", "LRA", "TruePk", "Lim On", "Input", "Limit", "Release", "Ceiling", "Lookahead", "Adaptive",
-                                     "Boost Only", "Loud Look", "Update"};
+    using namespace SimpleDSPParameters;
     float cl(float x, float a, float b) { return std::max(a, std::min(b, x)); }
     double cld(double x, double a, double b) { return std::max(a, std::min(b, x)); }
     float lin(float n, float a, float b) { return a + cl(n, 0.f, 1.f) * (b - a); }
@@ -65,7 +28,12 @@ namespace
     float invlog(float x, float a, float b) { return std::log(cl(x, a, b) / a) / std::log(b / a); }
     float db2lin(float x) { return std::pow(10.f, x / 20.f); }
     float amp2db(float x) { return 20.f * std::log10(std::max(x, 1e-6f)); }
-    bool toggle(int i) { return i == EqOn || i == RevOn || i == LoudOn || i == LimOn || i == Adaptive || i == LoudBoostOnly; }
+    bool finiteFloat(float value)
+    {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return (bits & 0x7f800000u) != 0x7f800000u;
+    }
 
     struct PeakWindow
     {
@@ -99,36 +67,6 @@ namespace
             return values[head];
         }
     };
-
-    struct Biquad
-    {
-        float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0, lf = -1, lg = 0, lq = 0;
-        void config(int sr, float f, float g, float q)
-        {
-            f = cl(f, 20.f, sr * .49f);
-            q = cl(q, .1f, 20.f);
-            if (f == lf && g == lg && q == lq)
-                return;
-            lf = f;
-            lg = g;
-            lq = q;
-            float A = std::pow(10.f, g / 40.f), w = 2.f * (float)Pi * f / sr, alpha = std::sin(w) / (2 * q), c = std::cos(w), d = 1 + alpha / A;
-            b0 = (1 + alpha * A) / d;
-            b1 = -2 * c / d;
-            b2 = (1 - alpha * A) / d;
-            a1 = -2 * c / d;
-            a2 = (1 - alpha / A) / d;
-        }
-        float run(float x)
-        {
-            float y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
-        }
-        void reset() { z1 = z2 = 0; }
-    };
-
     struct Loudness
     {
         int rate = 48000, subFrames = 4800, subCount = 0, subPos = 0, subValid = 0, gatePos = 0, gateValid = 0, lraPos = 0, lraValid = 0, lraHop = 0, updateBlocks = 0;
@@ -435,6 +373,7 @@ public:
             x.store(0);
         loud.init(rate);
         limiter.init(rate);
+        harmonic_exciter_init(&exciter, rate);
         setEditor(createSimpleDSPEditor(this, this));
         worker = std::thread(&SimpleDSP::reverbWorker, this);
     }
@@ -454,13 +393,23 @@ public:
     void defaults()
     {
         param[EqOn] = 0;
-        float f[4] = {100, 500, 2000, 8000};
-        for (int i = 0; i < 4; i++)
+        const float frequencies[4] = {100, 500, 2000, 8000};
+        for (int band = 0; band < Bands; band++)
         {
-            param[E1F + i * 3] = invlog(f[i], 20, 20000);
-            param[E1G + i * 3] = .5f;
-            param[E1Q + i * 3] = invlog(1, .1f, 20);
+            param[bandFrequency(band)] = invlog(band < 4 ? frequencies[band] : 1000.f, 20, 20000);
+            param[bandGain(band)] = .5f;
+            param[bandQuality(band)] = invlog(1, .1f, 20);
+            param[BandTypes + band] = 0;
+            param[BandEnabled + band] = 1;
+            param[BandPresent + band] = band < 4 ? 1.f : 0.f;
         }
+        param[ExciterOn] = 0;
+        param[ExciterFrequency] = invlog(3000, 20, 12000);
+        param[ExciterDrive] = .5f;
+        param[ExciterAmount] = .15f;
+        param[ExciterTone] = invlog(16000, 500, 22000);
+        param[ExciterEven] = .25f;
+        param[ExciterOutput] = 12.f / 18.f;
         param[RevOn] = 0;
         param[Room] = .5f;
         param[Decay] = (1.5f - .2f) / 5.8f;
@@ -484,9 +433,9 @@ public:
     void resume() override
     {
         rate = std::max(8000, (int)getSampleRate());
-        for (auto &c : eq)
-            for (auto &b : c)
-                b.reset();
+        std::memset(eq, 0, sizeof(eq));
+        harmonic_exciter_init(&exciter, rate);
+        uiRate.store(rate);
         loud.init(rate);
         limiter.init(rate);
         resetMeters();
@@ -505,6 +454,8 @@ public:
     {
         if (i < 0 || i >= ParamCount)
             return;
+        if (!finiteFloat(x))
+            return;
         param[i].store(cl(x, 0, 1));
         if (i == RevOn || i == Room || i == Decay || i == Damp)
             requestReverb();
@@ -517,12 +468,24 @@ public:
         float x = i >= 0 && i < ParamCount ? param[i].load() : 0;
         if (toggle(i))
             return x >= .5f;
-        if (i == E1F || i == E2F || i == E3F || i == E4F)
+        if (isBandValue(i, 0))
             return logmap(x, 20, 20000);
-        if (i == E1G || i == E2G || i == E3G || i == E4G)
-            return lin(x, -18, 18);
-        if (i == E1Q || i == E2Q || i == E3Q || i == E4Q)
+        if (isBandValue(i, 1))
+            return lin(x, -EqGainRange, EqGainRange);
+        if (isBandValue(i, 2))
             return logmap(x, .1f, 20);
+        if (isBandType(i))
+            return std::round(x * 6.f);
+        if (i == ExciterFrequency)
+            return logmap(x, 20, 12000);
+        if (i == ExciterTone)
+            return logmap(x, 500, 22000);
+        if (i == ExciterDrive)
+            return lin(x, 0, 24);
+        if (i == ExciterAmount || i == ExciterEven)
+            return lin(x, 0, 100);
+        if (i == ExciterOutput)
+            return lin(x, -12, 6);
         if (i == Room || i == Damp || i == Mix)
             return lin(x, 0, 100);
         if (i == Decay)
@@ -549,16 +512,27 @@ public:
             return 100.f + 100.f * std::round(x * 29.f);
         return x;
     }
-    void getParameterName(VstInt32 i, char *s) override { vst_strncpy(s, i >= 0 && i < ParamCount ? names[i] : "", kVstMaxParamStrLen); }
+    void getParameterName(VstInt32 i, char *s) override
+    {
+        if (i >= E1F && i < ParamCount && (isBandValue(i, 0) || isBandValue(i, 1) || isBandValue(i, 2) || i >= BandTypes))
+        {
+            int band = i < RevOn ? (i - E1F) / 3 : i < BandTypes ? 4 + (i - ExtraBands) / 3 : (i - BandTypes) % Bands;
+            const char *kind = isBandValue(i, 0) ? "F" : isBandValue(i, 1) ? "G" : isBandValue(i, 2) ? "Q" :
+                               isBandType(i) ? "Type" : i < BandPresent ? "On" : "Node";
+            std::snprintf(s, kVstMaxParamStrLen, "E%d %s", band + 1, kind);
+        }
+        else
+            vst_strncpy(s, parameterName(i), kVstMaxParamStrLen);
+    }
     void getParameterDisplay(VstInt32 i, char *s) override { format(i, s, kVstMaxParamStrLen); }
     void getParameterLabel(VstInt32 i, char *s) override
     {
         const char *u = "";
-        if (i == E1F || i == E2F || i == E3F || i == E4F)
+        if (isBandValue(i, 0) || i == ExciterFrequency || i == ExciterTone)
             u = "Hz";
-        else if (i == E1G || i == E2G || i == E3G || i == E4G || i == Target || i == TruePeak || i == LimInput || i == Limit || i == Ceiling)
+        else if (isBandValue(i, 1) || i == ExciterDrive || i == ExciterOutput || i == Target || i == TruePeak || i == LimInput || i == Limit || i == Ceiling)
             u = "dB";
-        else if (i == Room || i == Damp || i == Mix)
+        else if (i == Room || i == Damp || i == Mix || i == ExciterAmount || i == ExciterEven)
             u = "%";
         else if (i == Decay)
             u = "s";
@@ -601,13 +575,15 @@ public:
             loud.reset();
         if (!limOn && wasLim)
             limiter.reset();
-        if (eqOn)
-            for (int b = 0; b < Bands; b++)
-            {
-                float f = logmap(p[E1F + b * 3], 20, 20000), g = lin(p[E1G + b * 3], -18, 18), q = logmap(p[E1Q + b * 3], .1f, 20);
-                eq[0][b].config(rate, f, g, q);
-                eq[1][b].config(rate, f, g, q);
-            }
+        for (int band = 0; band < Bands; band++)
+            parametric_eq_prepare(&eq[band], (int)std::round(p[BandTypes + band] * 6.f),
+                eqOn && p[BandPresent + band] >= .5f && p[BandEnabled + band] >= .5f, rate,
+                logmap(p[bandFrequency(band)], 20, 20000), lin(p[bandGain(band)], -EqGainRange, EqGainRange),
+                logmap(p[bandQuality(band)], .1f, 20));
+        const float exciterParameters[EXCITER_PARAMETER_COUNT] = {
+            logmap(p[ExciterFrequency], 20, 12000), lin(p[ExciterDrive], 0, 24), p[ExciterAmount] * 100.f,
+            logmap(p[ExciterTone], 500, 22000), p[ExciterEven] * 100.f, lin(p[ExciterOutput], -12, 6)};
+        harmonic_exciter_prepare(&exciter, rate, p[ExciterOn] >= .5f, exciterParameters);
         std::unique_lock<std::mutex> rvlock(reverbMutex, std::defer_lock);
         if (revOn)
             rvlock.lock();
@@ -618,12 +594,9 @@ public:
             meter(std::max(std::fabs(l), std::fabs(r)), meterIn, heldIn, holdIn, mr, hr);
             unsigned w = waveWrite.load();
             waveIn[w] = .5f * (l + r);
-            if (eqOn)
-                for (int b = 0; b < 4; b++)
-                {
-                    l = eq[0][b].run(l);
-                    r = eq[1][b].run(r);
-                }
+            for (auto &band : eq)
+                parametric_eq_process(&band, &l, &r);
+            harmonic_exciter_process(&exciter, &l, &r);
             if (revOn && reverb)
             {
                 float wl = 0, wr = 0;
@@ -653,6 +626,7 @@ public:
         limiterGainDbPub = limOn ? amp2db(limiter.envelope) : 0.f;
     }
     float uiParameter(int i) const override { return i >= 0 && i < ParamCount ? param[i].load() : 0; }
+    int uiSampleRate() const override { return uiRate.load(); }
     void uiSetParameter(int i, float x) override { setParameterAutomated(i, x); }
     void uiBeginEdit(int i) override { beginEdit(i); }
     void uiEndEdit(int i) override { endEdit(i); }
@@ -663,17 +637,29 @@ public:
             return;
         char *end = nullptr;
         float v = (float)std::strtod(s, &end);
-        if (end == s)
+        if (end == s || !finiteFloat(v))
             return;
         float n = v;
         if (toggle(i))
             n = (v != 0.f || s[0] == 'o' || s[0] == 'O') ? 1.f : 0.f;
-        else if (i == E1F || i == E2F || i == E3F || i == E4F)
+        else if (isBandValue(i, 0))
             n = invlog(v, 20, 20000);
-        else if (i == E1G || i == E2G || i == E3G || i == E4G)
-            n = (v + 18) / 36;
-        else if (i == E1Q || i == E2Q || i == E3Q || i == E4Q)
+        else if (isBandValue(i, 1))
+            n = (v + EqGainRange) / (2.f * EqGainRange);
+        else if (isBandValue(i, 2))
             n = invlog(v, .1f, 20);
+        else if (isBandType(i))
+            n = std::round(v) / 6.f;
+        else if (i == ExciterFrequency)
+            n = invlog(v, 20, 12000);
+        else if (i == ExciterTone)
+            n = invlog(v, 500, 22000);
+        else if (i == ExciterDrive)
+            n = v / 24.f;
+        else if (i == ExciterAmount || i == ExciterEven)
+            n = v / 100.f;
+        else if (i == ExciterOutput)
+            n = (v + 12.f) / 18.f;
         else if (i == Room || i == Damp || i == Mix)
             n = v / 100;
         else if (i == Decay)
@@ -730,11 +716,13 @@ private:
         float x = actual(i);
         if (toggle(i))
             std::snprintf(s, z, "%s", x >= .5f ? "On" : "Off");
-        else if (i == E1F || i == E2F || i == E3F || i == E4F)
-            std::snprintf(s, z, x >= 1000 ? "%.2fk Hz" : "%.0f Hz", x >= 1000 ? x / 1000 : x);
-        else if (i == E1Q || i == E2Q || i == E3Q || i == E4Q)
+        else if (isBandValue(i, 0) || i == ExciterFrequency || i == ExciterTone)
+            std::snprintf(s, z, "%.0f Hz", x);
+        else if (isBandType(i))
+            std::snprintf(s, z, "%s", filterName((int)x));
+        else if (isBandValue(i, 2))
             std::snprintf(s, z, "%.2f", x);
-        else if (i == Room || i == Damp || i == Mix)
+        else if (i == Room || i == Damp || i == Mix || i == ExciterAmount || i == ExciterEven)
             std::snprintf(s, z, "%.0f%%", x);
         else if (i == Decay)
             std::snprintf(s, z, "%.2f s", x);
@@ -814,7 +802,9 @@ private:
         loudGainDbPub = loudPeakGainDbPub = limiterGainDbPub = 0;
     }
     std::array<std::atomic<float>, ParamCount> param;
-    Biquad eq[2][Bands];
+    ParametricEq eq[Bands]{};
+    HarmonicExciter exciter{};
+    std::atomic<int> uiRate{48000};
     Loudness loud;
     Limiter limiter;
     bool wasLoud = false, wasLim = false;
